@@ -26,7 +26,7 @@ _HEADER_RE = re.compile(
     r"rule\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([A-Za-z0-9_ ]+?))?\s*\{\Z"
 )
 _TOKEN_RE = re.compile(
-    r"\s*(\$\w+|#\w+|\d+|\.\.|==|!=|<=|>=|<|>|[()]|[A-Za-z_][A-Za-z0-9_]*)"
+    r"\s*(\$\w+|#\w+|\d+|\.\.|==|!=|<=|>=|<|>|[(),]|[A-Za-z_][A-Za-z0-9_]*)"
 )
 _COMPARE = {
     "==": lambda left, right: left == right,
@@ -125,22 +125,22 @@ def _parse_hex(body):
     """Return ``(value, mask)`` units for the tokens of a hex string."""
     units = []
     for token in body.split():
-        if token == "??":
-            units.append((0x00, 0x00))
-            continue
         if len(token) != 2:
             raise RuleError("bad hex token")
         high, low = token[0], token[1]
         if high == "?" and low == "?":
+            # Whole byte is arbitrary.
             units.append((0x00, 0x00))
         elif high == "?":
+            # ``?5`` fixes the low nibble only.
             if low not in _HEX:
                 raise RuleError("bad hex token")
-            units.append((int(low, 16) << 4, 0xF0))
+            units.append((int(low, 16), 0x0F))
         elif low == "?":
+            # ``5?`` fixes the high nibble only.
             if high not in _HEX:
                 raise RuleError("bad hex token")
-            units.append((int(high, 16), 0x0F))
+            units.append((int(high, 16) << 4, 0xF0))
         else:
             if high not in _HEX or low not in _HEX:
                 raise RuleError("bad hex token")
@@ -189,13 +189,20 @@ def parse_string_def(line):
     ident = ident[1:]
     rest = rest.strip()
     if rest.startswith("{"):
-        if not rest.endswith("}"):
+        close = rest.find("}")
+        if close == -1:
             raise RuleError("unterminated hex string")
-        modifiers, xor_from, xor_to = _parse_modifiers(rest[rest.index("}") + 1:])
+        modifiers, xor_from, xor_to = _parse_modifiers(rest[close + 1:])
+        body = rest[1:close]
+        # Validate the hex tokens up front so a bad definition can never be
+        # handed to a later stage.
+        _parse_hex(body)
+        if modifiers:
+            raise RuleError("hex strings take no modifiers")
         return StringDef(
             ident=ident,
             kind="hex",
-            body=rest[1:-1],
+            body=body,
             modifiers=tuple(sorted(modifiers)),
             xor_from=xor_from,
             xor_to=xor_to,
@@ -220,10 +227,14 @@ def parse_string_def(line):
     else:
         raise RuleError("unterminated text string")
     modifiers, xor_from, xor_to = _parse_modifiers(rest[index:])
+    body = "".join(buffer)
+    # Decode immediately so invalid escapes or an empty body fail at parse time.
+    if not _decode_text(body):
+        raise RuleError("empty text string")
     return StringDef(
         ident=ident,
         kind="text",
-        body="".join(buffer),
+        body=body,
         modifiers=tuple(sorted(modifiers)),
         xor_from=xor_from,
         xor_to=xor_to,
@@ -253,12 +264,14 @@ def compile_string(sdef):
     if "wide" in modifiers:
         if "ascii" in modifiers:
             forms.append(base)
-        forms.append(b"\x00".join(bytes([byte]) for byte in base))
+        # Each byte is followed by one zero byte; no terminator is appended.
+        forms.append(b"".join(bytes([byte, 0x00]) for byte in base))
     else:
         forms.append(base)
-    keys = [None]
     if "xor" in modifiers:
-        keys = list(range(max(1, sdef.xor_from), min(127, sdef.xor_to) + 1))
+        keys = list(range(sdef.xor_from, sdef.xor_to + 1))
+    else:
+        keys = [None]
     alternatives = []
     for form in forms:
         pattern = form.translate(_ASCII_FOLD) if nocase else form
@@ -292,6 +305,9 @@ def _match_at(data, folded, pos, alt):
 
 
 def _boundary_ok(data, pos, width):
+    # Zero bytes (and buffer edges) count as word boundaries.
+    if pos > 0 and data[pos - 1] in _WORD:
+        return False
     end = pos + width
     if end < len(data) and data[end] in _WORD:
         return False
@@ -299,25 +315,29 @@ def _boundary_ok(data, pos, width):
 
 
 def _scan_data(alternatives, data):
-    """Return ``(offset, length, key)`` triples sorted by offset."""
-    folded = data
-    found = set()
-    for alt in alternatives:
-        width = len(alt.pattern)
-        if width == 0:
-            continue
-        pos = 0
-        while pos + width <= len(data):
+    """Return non-overlapping ``(offset, length, key)`` triples in ascending order."""
+    folded = data.translate(_ASCII_FOLD)
+    hits = []
+    pos = 0
+    size = len(data)
+    while pos < size:
+        hit = None
+        for alt in alternatives:
+            width = len(alt.pattern)
+            if width == 0 or pos + width > size:
+                continue
             if _match_at(data, folded, pos, alt) and (
                 not alt.fullword or _boundary_ok(data, pos, width)
             ):
-                found.add((pos, width, alt.key))
-                pos += 1
-            else:
-                pos += 1
-    return sorted(
-        found, key=lambda item: (item[0], item[1], -1 if item[2] is None else item[2])
-    )
+                hit = (pos, width, alt.key)
+                break
+        if hit is None:
+            pos += 1
+        else:
+            # Hits of one identifier never overlap: resume at the hit tail.
+            hits.append(hit)
+            pos += hit[1]
+    return hits
 
 
 def find_matches(sdef, data):
@@ -342,12 +362,13 @@ def _tokenize(text):
 
 
 class _ConditionParser:
+    # Precedence, tightest first: not, and, or.
     def __init__(self, tokens):
         self.tokens = list(tokens)
         self.index = 0
 
     def parse(self):
-        node = self._and()
+        node = self._or()
         if self.index != len(self.tokens):
             raise RuleError("trailing condition tokens")
         return node
@@ -367,18 +388,24 @@ class _ConditionParser:
         if got != token:
             raise RuleError("expected %r" % token)
 
+    def _number(self):
+        token = self._next()
+        if not token.isdigit():
+            raise RuleError("expected integer")
+        return int(token)
+
     def _or(self):
-        node = self._unary()
+        node = self._and()
         while self._peek() == "or":
             self._next()
-            node = ("or", node, self._unary())
+            node = ("or", node, self._and())
         return node
 
     def _and(self):
-        node = self._or()
+        node = self._unary()
         while self._peek() == "and":
             self._next()
-            node = ("and", node, self._or())
+            node = ("and", node, self._unary())
         return node
 
     def _unary(self):
@@ -393,7 +420,7 @@ class _ConditionParser:
             raise RuleError("unexpected end of condition")
         if token == "(":
             self._next()
-            node = self._and()
+            node = self._or()
             self._expect(")")
             return node
         if token in ("all", "any"):
@@ -430,24 +457,22 @@ class _ConditionParser:
             operator = self._next()
             if operator not in _COMPARE:
                 raise RuleError("bad count operator")
-            node = ("count", ident, operator, int(self._next()))
-        elif token in ("true", "false"):
-            return ("const", token == "true")
+            node = ("count", ident, operator, self._number())
         else:
             raise RuleError("bad condition term")
         if self._peek() == "at":
             self._next()
             if token.startswith("#"):
                 raise RuleError("at takes a string identifier")
-            return ("at", ident, int(self._next()))
+            return ("at", ident, self._number())
         if self._peek() == "in":
             self._next()
             if token.startswith("#"):
                 raise RuleError("in takes a string identifier")
             self._expect("(")
-            low = int(self._next())
+            low = self._number()
             self._expect("..")
-            high = int(self._next())
+            high = self._number()
             self._expect(")")
             return ("in", ident, low, high)
         return node
@@ -520,6 +545,8 @@ def parse_rule(text):
             meta[key] = value
         elif state == "strings":
             sdef = parse_string_def(line)
+            if sdef.ident in defs:
+                raise RuleError("duplicate string identifier")
             defs[sdef.ident] = sdef
         elif state == "condition":
             condition_lines.append(line)
@@ -597,7 +624,8 @@ def _eval(node, grouped, strings):
         return any(match.offset == offset for match in grouped.get(ident, ()))
     if kind == "in":
         _, ident, low, high = node
-        return any(low < match.offset < high for match in grouped.get(ident, ()))
+        # Both ends of the interval are inclusive.
+        return any(low <= match.offset <= high for match in grouped.get(ident, ()))
     if kind == "not":
         return not _eval(node[1], grouped, strings)
     if kind == "and":
@@ -607,10 +635,10 @@ def _eval(node, grouped, strings):
     if kind == "quant":
         which, idents = node[1], node[2]
         names = list(strings) if idents is None else list(idents)
-        if not names:
-            return False
         if which == "any":
+            # Empty set: any is false.
             return any(bool(grouped.get(name)) for name in names)
+        # Empty set: all is vacuously true.
         return all(bool(grouped.get(name)) for name in names)
     raise RuleError("unknown condition node")
 
